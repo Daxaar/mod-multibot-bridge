@@ -22951,8 +22951,7 @@ struct GatheringAlertSettings
 {
     bool enabled = false;
     float range = 60.0f;
-    uint32 interval = 5000;
-    uint32 cooldown = 30000;
+    uint32 interval = 2000;
     uint32 expiry = 300000;
 };
 
@@ -22969,8 +22968,7 @@ public:
         GatheringAlertSettings config;
         config.enabled = sConfigMgr->GetOption<bool>("MultiBotBridge.GatheringAlerts.Enable", false);
         config.range = std::clamp(sConfigMgr->GetOption<float>("MultiBotBridge.GatheringAlerts.Range", 60.0f), 5.0f, 100.0f);
-        config.interval = std::clamp(sConfigMgr->GetOption<uint32>("MultiBotBridge.GatheringAlerts.IntervalMs", 5000), 2000u, 60000u);
-        config.cooldown = std::clamp(sConfigMgr->GetOption<uint32>("MultiBotBridge.GatheringAlerts.CooldownMs", 30000), 5000u, 300000u);
+        config.interval = std::clamp(sConfigMgr->GetOption<uint32>("MultiBotBridge.GatheringAlerts.IntervalMs", 2000), 2000u, 60000u);
         config.expiry = std::clamp(sConfigMgr->GetOption<uint32>("MultiBotBridge.GatheringAlerts.ExpiryMs", 300000), 60000u, 3600000u);
         std::lock_guard lock(gatheringSettingsMutex);
         gatheringSettings = config;
@@ -22985,7 +22983,6 @@ struct GatheringAlertState
     uint32 map = 0;
     uint32 instance = 0;
     GatheringClock::time_point nextCheck{};
-    GatheringClock::time_point nextAlert{};
     std::map<ObjectGuid, GatheringClock::time_point> reported;
 };
 std::mutex gatheringStateMutex;
@@ -23039,7 +23036,6 @@ void CheckGatheringAlerts(Player* player)
     auto const playerGuid = player->GetGUID();
     auto const groupGuid = group->GetGUID();
     std::set<ObjectGuid> reported, stillNearby;
-    bool mayAlert = false;
     {
         std::lock_guard lock(gatheringStateMutex);
         auto& state = gatheringStates[playerGuid];
@@ -23058,11 +23054,8 @@ void CheckGatheringAlerts(Player* player)
                 it = state.reported.erase(it);
             else
                 ++it;
-        mayAlert = now >= state.nextAlert;
         for (auto const& entry : state.reported)
             reported.insert(entry.first);
-        if (!mayAlert && reported.empty())
-            return;
     }
 
     PlayerbotMgr* manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
@@ -23098,7 +23091,7 @@ void CheckGatheringAlerts(Player* player)
                 stillNearby.insert(guid);
                 continue;
             }
-            if (!mayAlert || !bot->CanSeeOrDetect(node, false, true) || !bot->IsWithinLOSInMap(node))
+            if (!bot->CanSeeOrDetect(node, false, true) || !bot->IsWithinLOSInMap(node))
                 continue;
             float distance = player->GetExactDist2d(node);
             if (distance >= bestDistance)
@@ -23140,7 +23133,6 @@ void CheckGatheringAlerts(Player* player)
         if (state.reported.size() >= 256 || state.reported.count(best->GetGUID()))
             return;
         state.reported[best->GetGUID()] = now + std::chrono::milliseconds(config.expiry);
-        state.nextAlert = now + std::chrono::milliseconds(config.cooldown);
     }
     observer->Whisper(message.str(), LANG_UNIVERSAL, player);
 }
