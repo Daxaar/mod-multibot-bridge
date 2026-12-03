@@ -23124,7 +23124,8 @@ void CheckGatheringAlerts(Player* player)
                 stillNearby.insert(guid);
                 continue;
             }
-            if (!bot->CanSeeOrDetect(node, false, true) || !bot->IsWithinLOSInMap(node))
+            // Resource tracking can spot nodes behind terrain; actual gathering still requires LOS.
+            if (!bot->CanSeeOrDetect(node, false, true))
                 continue;
             float distance = player->GetExactDist2d(node);
             if (distance >= bestDistance)
