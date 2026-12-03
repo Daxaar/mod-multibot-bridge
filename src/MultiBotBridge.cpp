@@ -22946,6 +22946,205 @@ if (requestType == "HUNTER_PET_MANAGE")
     return SendProtocolError(player, replyType, normalized, requestType, "", "UNKNOWN_RUN");
 }
 
+// Party gathering alerts use the existing Playerbots nearby-object and loot eligibility APIs.
+struct GatheringAlertSettings
+{
+    bool enabled = false;
+    float range = 60.0f;
+    uint32 interval = 5000;
+    uint32 cooldown = 30000;
+    uint32 expiry = 300000;
+};
+
+std::mutex gatheringSettingsMutex;
+GatheringAlertSettings gatheringSettings;
+std::atomic<bool> gatheringEnabled{false};
+
+class GatheringAlertConfig final : public WorldScript
+{
+public:
+    GatheringAlertConfig() : WorldScript("GatheringAlertConfig") { }
+    void OnAfterConfigLoad(bool /*reload*/) override
+    {
+        GatheringAlertSettings config;
+        config.enabled = sConfigMgr->GetOption<bool>("MultiBotBridge.GatheringAlerts.Enable", false);
+        config.range = std::clamp(sConfigMgr->GetOption<float>("MultiBotBridge.GatheringAlerts.Range", 60.0f), 5.0f, 100.0f);
+        config.interval = std::clamp(sConfigMgr->GetOption<uint32>("MultiBotBridge.GatheringAlerts.IntervalMs", 5000), 2000u, 60000u);
+        config.cooldown = std::clamp(sConfigMgr->GetOption<uint32>("MultiBotBridge.GatheringAlerts.CooldownMs", 30000), 5000u, 300000u);
+        config.expiry = std::clamp(sConfigMgr->GetOption<uint32>("MultiBotBridge.GatheringAlerts.ExpiryMs", 300000), 60000u, 3600000u);
+        std::lock_guard lock(gatheringSettingsMutex);
+        gatheringSettings = config;
+        gatheringEnabled.store(config.enabled, std::memory_order_relaxed);
+    }
+};
+
+using GatheringClock = std::chrono::steady_clock;
+struct GatheringAlertState
+{
+    ObjectGuid group;
+    uint32 map = 0;
+    uint32 instance = 0;
+    GatheringClock::time_point nextCheck{};
+    GatheringClock::time_point nextAlert{};
+    std::map<ObjectGuid, GatheringClock::time_point> reported;
+};
+std::mutex gatheringStateMutex;
+std::map<ObjectGuid, GatheringAlertState> gatheringStates;
+
+void ClearGatheringAlerts(Player* player)
+{
+    if (!player || !player->GetSession() || player->GetSession()->IsHeadless())
+        return;
+    std::lock_guard lock(gatheringStateMutex);
+    gatheringStates.erase(player->GetGUID());
+}
+
+bool GatheringCoordinates(GameObject const* object, float& x, float& y)
+{
+    float const worldX = object->GetPositionX(), worldY = object->GetPositionY();
+    x = worldX;
+    y = worldY;
+    Map2ZoneCoordinates(x, y, object->GetZoneId());
+    if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || x > 100 || y < 0 || y > 100 ||
+        (x == worldX && y == worldY))
+        return false;
+    float checkX = x, checkY = y;
+    Zone2MapCoordinates(checkX, checkY, object->GetZoneId());
+    return std::abs(checkX-worldX) < 0.1f && std::abs(checkY-worldY) < 0.1f;
+}
+
+void CheckGatheringAlerts(Player* player)
+{
+    if (!gatheringEnabled.load(std::memory_order_relaxed) || !player || !player->GetSession() ||
+        player->GetSession()->IsHeadless() || !player->IsInWorld() || player->IsBeingTeleported())
+        return;
+
+    Group* group = player->GetGroup();
+    if (!group)
+    {
+        ClearGatheringAlerts(player);
+        return;
+    }
+    if (player->IsInCombat() || !player->IsAlive())
+        return;
+
+    auto now = GatheringClock::now();
+    GatheringAlertSettings config;
+    {
+        std::lock_guard lock(gatheringSettingsMutex);
+        config = gatheringSettings;
+    }
+    if (!config.enabled)
+        return;
+    auto const playerGuid = player->GetGUID();
+    auto const groupGuid = group->GetGUID();
+    std::set<ObjectGuid> reported, stillNearby;
+    bool mayAlert = false;
+    {
+        std::lock_guard lock(gatheringStateMutex);
+        auto& state = gatheringStates[playerGuid];
+        if (state.group != groupGuid || state.map != player->GetMapId() || state.instance != player->GetInstanceId())
+        {
+            state = {};
+            state.group = groupGuid;
+            state.map = player->GetMapId();
+            state.instance = player->GetInstanceId();
+        }
+        if (now < state.nextCheck)
+            return;
+        state.nextCheck = now + std::chrono::milliseconds(config.interval);
+        for (auto it = state.reported.begin(); it != state.reported.end();)
+            if (it->second <= now)
+                it = state.reported.erase(it);
+            else
+                ++it;
+        mayAlert = now >= state.nextAlert;
+        for (auto const& entry : state.reported)
+            reported.insert(entry.first);
+        if (!mayAlert && reported.empty())
+            return;
+    }
+
+    PlayerbotMgr* manager = sPlayerbotsMgr.GetPlayerbotMgr(player);
+    if (!manager)
+        return;
+    GameObject* best = nullptr;
+    Player* observer = nullptr;
+    float bestDistance = config.range + 1.0f;
+    float bestX = 0, bestY = 0;
+    // Only members on this player's map, owned by this player's bot manager.
+    for (auto const& reference : player->GetMap()->GetPlayers())
+    {
+        Player* bot = reference.GetSource();
+        if (!bot || bot == player || manager->GetPlayerBot(bot->GetGUID()) != bot ||
+            bot->GetGroup() != group || !bot->IsInWorld() || bot->IsBeingTeleported() ||
+            !bot->IsAlive() || bot->IsInCombat() || bot->GetZoneId() != player->GetZoneId() ||
+            !player->IsWithinDistInMap(bot, config.range) || sRandomPlayerbotMgr.IsRandomBot(bot))
+            continue;
+        PlayerbotAI* ai = sPlayerbotsMgr.GetPlayerbotAI(bot);
+        if (!ai || ai->GetMaster() != player ||
+            (!bot->HasSkill(SKILL_HERBALISM) && !bot->HasSkill(SKILL_MINING)))
+            continue;
+        auto objects = ai->GetAiObjectContext()->GetValue<GuidVector>("nearest game objects")->Get();
+        for (ObjectGuid const& guid : objects)
+        {
+            GameObject* node = ai->GetGameObject(guid);
+            if (!node || node->GetGoType() != GAMEOBJECT_TYPE_CHEST || !node->isSpawned() ||
+                node->getLootState() != GO_READY || node->GetGoState() != GO_STATE_READY ||
+                !bot->IsWithinDistInMap(node, config.range) || node->GetZoneId() != player->GetZoneId())
+                continue;
+            if (reported.count(guid))
+            {
+                stillNearby.insert(guid);
+                continue;
+            }
+            if (!mayAlert || !bot->CanSeeOrDetect(node, false, true) || !bot->IsWithinLOSInMap(node))
+                continue;
+            float distance = player->GetExactDist2d(node);
+            if (distance >= bestDistance)
+                continue;
+            LootObject loot(bot, guid);
+            if (!loot.IsLootPossible(bot) ||
+                (loot.skillId != SKILL_HERBALISM && loot.skillId != SKILL_MINING))
+                continue;
+            float x, y;
+            if (!GatheringCoordinates(node, x, y))
+                continue;
+            best = node;
+            observer = bot;
+            bestDistance = distance;
+            bestX = x;
+            bestY = y;
+        }
+    }
+    if (!stillNearby.empty())
+    {
+        std::lock_guard lock(gatheringStateMutex);
+        auto& state = gatheringStates[playerGuid];
+        for (auto const& guid : stillNearby)
+            state.reported[guid] = now + std::chrono::milliseconds(config.expiry);
+    }
+    if (!best || !observer)
+        return;
+    auto const* area = sAreaTableStore.LookupEntry(best->GetZoneId());
+    if (!area || !area->area_name[0])
+        return;
+    static char const* const directions[] = {"north", "northwest", "west", "southwest", "south", "southeast", "east", "northeast"};
+    unsigned direction = static_cast<unsigned>(std::floor(player->GetAngle(best) / (3.14159265358979323846f / 4.0f) + 0.5f)) % 8;
+    std::ostringstream message;
+    message << best->GetName() << " spotted - " << std::lround(bestDistance) << " yards " << directions[direction]
+            << ". " << area->area_name[0] << " (" << std::fixed << std::setprecision(1) << bestX << ", " << bestY << ").";
+    {
+        std::lock_guard lock(gatheringStateMutex);
+        auto& state = gatheringStates[playerGuid];
+        if (state.reported.size() >= 256 || state.reported.count(best->GetGUID()))
+            return;
+        state.reported[best->GetGUID()] = now + std::chrono::milliseconds(config.expiry);
+        state.nextAlert = now + std::chrono::milliseconds(config.cooldown);
+    }
+    observer->Whisper(message.str(), LANG_UNIVERSAL, player);
+}
+
 class MultiBotBridgePlayerScript final : public PlayerScript
 {
 public:
@@ -23019,11 +23218,13 @@ public:
     void OnPlayerAfterUpdate(Player* player, uint32 /*p_time*/) override
     {
         FlushEquipEvents(player);
+        CheckGatheringAlerts(player);
     }
 
     void OnPlayerBeforeLogout(Player* player) override
     {
         ClearEquipEventState(player);
+        ClearGatheringAlerts(player);
         CancelPendingWarlockStoneSwitch(player, "STONE_LOGOUT", false);
         CancelPendingOrdinaryWarlockStoneSwitchesForPlayer(player, "STONE_LOGOUT", false);
     }
@@ -23063,4 +23264,5 @@ void AddSC_multibot_bridge()
         LOG_INFO("server.loading", "mod-multibot-bridge loaded");
     WriteBridgeFileLog("STARTUP mod-multibot-bridge loaded");
     new MultiBotBridgePlayerScript();
+    new GatheringAlertConfig();
 }
