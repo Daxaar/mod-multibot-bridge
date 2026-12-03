@@ -23049,11 +23049,7 @@ void CheckGatheringAlerts(Player* player)
         if (now < state.nextCheck)
             return;
         state.nextCheck = now + std::chrono::milliseconds(config.interval);
-        for (auto it = state.reported.begin(); it != state.reported.end();)
-            if (it->second <= now)
-                it = state.reported.erase(it);
-            else
-                ++it;
+        // Keep even expired reports until this scan has refreshed nodes still nearby.
         for (auto const& entry : state.reported)
             reported.insert(entry.first);
     }
@@ -23065,10 +23061,10 @@ void CheckGatheringAlerts(Player* player)
     Player* observer = nullptr;
     float bestDistance = config.range + 1.0f;
     float bestX = 0, bestY = 0;
-    // Only members on this player's map, owned by this player's bot manager.
-    for (auto const& reference : player->GetMap()->GetPlayers())
+    // Scale with group size, resolving only members on this player's map.
+    for (auto const& member : group->GetMemberSlots())
     {
-        Player* bot = reference.GetSource();
+        Player* bot = ObjectAccessor::GetPlayer(*player, member.guid);
         if (!bot || bot == player || manager->GetPlayerBot(bot->GetGUID()) != bot ||
             bot->GetGroup() != group || !bot->IsInWorld() || bot->IsBeingTeleported() ||
             !bot->IsAlive() || bot->IsInCombat() || bot->GetZoneId() != player->GetZoneId() ||
@@ -23110,12 +23106,16 @@ void CheckGatheringAlerts(Player* player)
             bestY = y;
         }
     }
-    if (!stillNearby.empty())
     {
         std::lock_guard lock(gatheringStateMutex);
         auto& state = gatheringStates[playerGuid];
         for (auto const& guid : stillNearby)
             state.reported[guid] = now + std::chrono::milliseconds(config.expiry);
+        for (auto it = state.reported.begin(); it != state.reported.end();)
+            if (it->second <= now)
+                it = state.reported.erase(it);
+            else
+                ++it;
     }
     if (!best || !observer)
         return;
@@ -23130,8 +23130,15 @@ void CheckGatheringAlerts(Player* player)
     {
         std::lock_guard lock(gatheringStateMutex);
         auto& state = gatheringStates[playerGuid];
-        if (state.reported.size() >= 256 || state.reported.count(best->GetGUID()))
+        if (state.reported.count(best->GetGUID()))
             return;
+        // Keep the history bounded without blocking notifications for new nodes.
+        if (state.reported.size() >= 256)
+        {
+            auto oldest = std::min_element(state.reported.begin(), state.reported.end(),
+                [](auto const& a, auto const& b) { return a.second < b.second; });
+            state.reported.erase(oldest);
+        }
         state.reported[best->GetGUID()] = now + std::chrono::milliseconds(config.expiry);
     }
     observer->Whisper(message.str(), LANG_UNIVERSAL, player);
