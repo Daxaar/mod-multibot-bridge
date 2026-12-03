@@ -22946,7 +22946,7 @@ if (requestType == "HUNTER_PET_MANAGE")
     return SendProtocolError(player, replyType, normalized, requestType, "", "UNKNOWN_RUN");
 }
 
-// Party gathering alerts use the existing Playerbots nearby-object and loot eligibility APIs.
+// Party gathering alerts use Playerbots nearby objects and core gathering lock data.
 struct GatheringAlertSettings
 {
     bool enabled = false;
@@ -23008,6 +23008,43 @@ bool GatheringCoordinates(GameObject const* object, float& x, float& y)
     float checkX = x, checkY = y;
     Zone2MapCoordinates(checkX, checkY, object->GetZoneId());
     return std::abs(checkX-worldX) < 0.1f && std::abs(checkY-worldY) < 0.1f;
+}
+
+// Spotting differs from gathering: a bot need not be at interaction height yet.
+// Use the node's lock requirements rather than LootObject::IsLootPossible, which
+// rejects targets more than three yards above or below the bot.
+bool CanSpotGatheringNode(Player* bot, GameObject* node)
+{
+    if (node->IsHostileTo(bot) || node->HasFlag(GAMEOBJECT_FLAGS, GO_FLAG_NOT_SELECTABLE) ||
+        (node->HasFlag(GAMEOBJECT_FLAGS, GO_FLAG_INTERACT_COND) && !node->ActivateToQuest(bot)) ||
+        !node->GetGOInfo()->GetLootId())
+        return false;
+
+    auto const* lock = sLockStore.LookupEntry(node->GetGOInfo()->GetLockId());
+    if (!lock)
+        return false;
+
+    for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
+    {
+        if (lock->Type[i] != LOCK_KEY_SKILL || !lock->Index[i])
+            continue;
+
+        SkillType const skill = SkillByLockType(LockType(lock->Index[i]));
+        if ((skill != SKILL_HERBALISM && skill != SKILL_MINING) || !bot->HasSkill(skill) ||
+            bot->GetSkillValue(skill) < std::max(1u, lock->Skill[i]))
+            continue;
+
+        if (skill == SKILL_MINING)
+        {
+            // Same mining tools accepted by Playerbots' gathering eligibility check.
+            static constexpr uint32 tools[] = {756, 778, 1819, 1893, 1959, 2901, 9465, 20723, 40772, 40892, 40893};
+            if (std::none_of(std::begin(tools), std::end(tools),
+                [bot](uint32 item) { return bot->HasItemCount(item, 1); }))
+                continue;
+        }
+        return true;
+    }
+    return false;
 }
 
 void CheckGatheringAlerts(Player* player)
@@ -23092,9 +23129,7 @@ void CheckGatheringAlerts(Player* player)
             float distance = player->GetExactDist2d(node);
             if (distance >= bestDistance)
                 continue;
-            LootObject loot(bot, guid);
-            if (!loot.IsLootPossible(bot) ||
-                (loot.skillId != SKILL_HERBALISM && loot.skillId != SKILL_MINING))
+            if (!CanSpotGatheringNode(bot, node))
                 continue;
             float x, y;
             if (!GatheringCoordinates(node, x, y))
